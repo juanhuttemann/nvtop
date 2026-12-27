@@ -638,12 +638,49 @@ void gpuinfo_intel_refresh_dynamic_info(struct gpu_info *_gpu_info) {
     SET_GPUINFO_DYNAMIC(dynamic_info, gpu_clock_speed_max, val);
   }
   // GPU memory clock
-  // Intel only exposes the maximum memory frequency, so report it as such
+  // Intel only exposes the maximum memory frequency, so report it as such;
+  // if patched xe_gt_oc exposes tile0/gt0/oc/mem_speed (GDDR6 Mbps), convert Mbps/8 -> MHz
   const char *mem_max_freq;
   const char *mem_max_freq_sysattr = is_xe ? "tile0/memory/freq0/max_freq" : "gt/gt0/mem_RP0_freq_mhz";
   if (nvtop_device_get_sysattr_value(clock_device, mem_max_freq_sysattr, &mem_max_freq) >= 0) {
     unsigned val = strtoul(mem_max_freq, NULL, 10);
     SET_GPUINFO_DYNAMIC(dynamic_info, mem_clock_speed_max, val);
+  }
+  if (is_xe && !GPUINFO_DYNAMIC_FIELD_VALID(dynamic_info, mem_clock_speed)) {
+    /* Cache oc/mem_speed for 30s so nvtop does not poll PCODE mailbox (0x5e/5/0x17) at 1 Hz */
+    static struct {
+      char pdev[32];
+      unsigned mhz;
+      time_t last_read;
+    } oc_cache[8] = {0};
+    time_t now_s = time(NULL);
+    const char *pdev = gpu_info->base.pdev;
+    int slot = -1;
+    for (int i = 0; i < 8; i++) {
+      if (oc_cache[i].pdev[0] && strcmp(oc_cache[i].pdev, pdev) == 0) {
+        slot = i;
+        break;
+      }
+      if (slot < 0 && !oc_cache[i].pdev[0])
+        slot = i;
+    }
+    if (slot >= 0) {
+      if (!oc_cache[slot].pdev[0] || (now_s - oc_cache[slot].last_read) >= 30) {
+        snprintf(oc_cache[slot].pdev, sizeof(oc_cache[slot].pdev), "%s", pdev);
+        oc_cache[slot].last_read = now_s;
+        const char *oc_mem_speed;
+        if (nvtop_device_get_sysattr_value(clock_device, "tile0/gt0/oc/mem_speed", &oc_mem_speed) >= 0) {
+          unsigned mbps = strtoul(oc_mem_speed, NULL, 10);
+          if (mbps > 0)
+            oc_cache[slot].mhz = mbps / 8;
+        }
+      }
+      if (oc_cache[slot].mhz > 0) {
+        SET_GPUINFO_DYNAMIC(dynamic_info, mem_clock_speed, oc_cache[slot].mhz);
+        if (!GPUINFO_DYNAMIC_FIELD_VALID(dynamic_info, mem_clock_speed_max))
+          SET_GPUINFO_DYNAMIC(dynamic_info, mem_clock_speed_max, oc_cache[slot].mhz);
+      }
+    }
   }
 
   refresh_pcie_link(gpu_info);
